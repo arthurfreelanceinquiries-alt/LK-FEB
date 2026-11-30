@@ -2,6 +2,20 @@
 
 > `AGENTS.md` adalah kontrak kanonis lintas harness. `CLAUDE.md`, `GEMINI.md`, dan instruksi Copilot hanya adapter tipis yang menunjuk ke sini.
 
+## Portal Engineering Relay (separate lane)
+
+For PORTAL LK-FEB development or a clearly identified Portal continuation, read
+`docs/agent/AI_RELAY.md`, `docs/agent/PORTAL_HANDOFF.md`, and
+`docs/agent/PORTAL_SPEC_INDEX.md` in addition to this contract, project state,
+decisions, open tasks and dashboard. Portal source is in the separate
+`portal-bem-feb-ukrida` repository. Use the latest verified shared checkpoint,
+inspect actual Git state, and honor its gates. If the context is ambiguous between
+administrative and Portal work, ask which task; never overwrite an active task.
+The administrative bootstrap below remains unchanged for administrative work.
+Save a private local checkpoint before switching AI or reaching quota limits.
+Remote sharing needs an explicitly approved, redacted checkpoint and code ref.
+Do not automatically commit, push, publish, change schema or deploy.
+
 ## Cross-Harness Session Bootstrap (Canonical)
 
 When Arthur says **"lanjut"**, **"continue"**, or **"kerjakan task aktif"**, do not ask him to find or paste an old prompt.

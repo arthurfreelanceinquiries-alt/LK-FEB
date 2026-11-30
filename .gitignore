@@ -30,3 +30,6 @@ scratch/
 
 # Local cross-harness active task
 .agent/CURRENT_TASK.md
+
+# Private local Portal relay checkpoint
+.agent/PORTAL_HANDOFF.draft.md
