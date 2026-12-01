@@ -38,3 +38,8 @@
 - Ketua BEM FEB: Arthur Reezan (312023002)  
 - Pelindung: Dr. Diana Frederica S.E., M.Ak., CFP®., CHCP-A
 - Alamat: Jl. Tanjung Duren Raya no. 4, Jakarta Barat
+
+## Portal Engineering Relay (Jalur Terpisah)
+- Untuk pekerjaan rekayasa **PORTAL LK-FEB**, ikuti kontrak `AGENTS.md` dan baca `docs/agent/AI_RELAY.md`, `docs/agent/PORTAL_HANDOFF.md`, serta `docs/agent/PORTAL_SPEC_INDEX.md` di samping `00_DASHBOARD_SECOND_BRAIN.md`.
+- Jangan mencampur task rekayasa Portal ke antrean administratif (`CURRENT_TASK.md` / `OPEN_TASKS.md`) dan jangan menimpa task lokal aktif. Jika konteks ambigu antara jalur administratif dan Portal, tanyakan jalur mana yang dimaksud.
+- Source code Portal berada di repositori terpisah `portal-bem-feb-ukrida`; patuhi semua gate yang belum diselesaikan dan jangan auto-commit, push, merge, deploy, atau mengubah skema produksi tanpa persetujuan eksplisit.
