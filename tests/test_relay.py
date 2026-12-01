@@ -8,6 +8,7 @@ import stat
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 from unittest import mock
 
@@ -53,6 +54,8 @@ class _BaseRelayTestCase(unittest.TestCase):
             git(repo, 'commit', '-qm', 'initial')
         self.app_head = git(self.app, 'rev-parse', 'HEAD')
         self.admin_initial = git(self.admin, 'rev-parse', 'HEAD')
+        git(self.app, 'update-ref', 'refs/remotes/origin/main', self.app_head)
+        git(self.admin, 'update-ref', 'refs/remotes/origin/main', self.admin_initial)
         (self.admin / 'docs/agent').mkdir(parents=True)
         (self.admin / relay.SHARED).write_text(
             '# PORTAL LK-FEB — shared engineering checkpoint\n\n'
@@ -66,7 +69,7 @@ class _BaseRelayTestCase(unittest.TestCase):
             encoding='utf-8',
         )
         (self.admin / '.gitignore').write_text(
-            relay.DRAFT + '\n' + relay.HISTORY_DIR + '/\n',
+            relay.DRAFT + '\n' + relay.HISTORY_DIR + '/\n' + relay.PRIVATE_TMP_DIR + '/\n',
             encoding='utf-8',
         )
         git(self.admin, 'add', '.')
@@ -107,7 +110,7 @@ class _BaseRelayTestCase(unittest.TestCase):
 
 
 class RelayUnitTests(_BaseRelayTestCase):
-    """Deterministic unit & regression tests (zero OS-privilege skips)."""
+    """Deterministic cross-platform unit & regression tests (zero OS-privilege skips)."""
 
     def test_resume_clean_and_strict_passes(self) -> None:
         code, out, err = self.run_cmd('resume', '--app', str(self.app), '--strict')
@@ -117,12 +120,14 @@ class RelayUnitTests(_BaseRelayTestCase):
         self.assertIn('\n## Current app\n', out)
         self.assertNotIn(' ## Current app', out)
         self.assertIn('Recent commits:', out)
-        self.assertIn('## Drift & Staleness Check', out)
+        self.assertIn('Admin ancestry vs shared ref: VERIFIED', out)
+        self.assertIn('App ancestry vs shared ref: VERIFIED', out)
+        self.assertIn('Worktree content fingerprint: sha256:', out)
 
     def test_resume_displays_existing_local_draft(self) -> None:
         code, _, err = self.checkpoint('--completed', 'Step one')
         self.assertEqual(code, 0, err)
-        code, out, err = self.run_cmd('resume', '--app', str(self.app))
+        code, out, err = self.run_cmd('resume', '--app', str(self.app), '--strict')
         self.assertEqual(code, 0, err)
         self.assertIn('--- LOCAL DRAFT', out)
         self.assertIn('Step one', out)
@@ -167,7 +172,6 @@ class RelayUnitTests(_BaseRelayTestCase):
         for kw in seen_calls:
             self.assertEqual(kw['env'].get('GIT_OPTIONAL_LOCKS'), '0')
             self.assertEqual(kw['env'].get('GIT_TERMINAL_PROMPT'), '0')
-            self.assertEqual(kw.get('encoding'), 'utf-8')
             self.assertEqual(kw.get('timeout'), relay.GIT_TIMEOUT_SECONDS)
 
         self.assertEqual(sha256_file(app_index), app_idx_before)
@@ -191,7 +195,7 @@ class RelayUnitTests(_BaseRelayTestCase):
 
         code, _, err = self.checkpoint('--blocker', 'Missing SHA', status='blocked')
         self.assertEqual(code, 0, err)
-        code, _, err = self.checkpoint('--test', 'unit 10/10 PASS', status='done')
+        code, _, err = self.checkpoint('--expected-revision', '1', '--test', 'unit PASS', status='done')
         self.assertEqual(code, 0, err)
 
     def test_repo_root_and_detached_head_edges(self) -> None:
@@ -209,31 +213,39 @@ class RelayUnitTests(_BaseRelayTestCase):
         self.assertEqual(code, 2)
 
         git(self.app, 'checkout', '--detach', '-q', self.app_head)
-        code, out, err = self.run_cmd('resume', '--app', str(self.app))
-        self.assertEqual(code, 0, err)
+        code, out, _ = self.run_cmd('resume', '--app', str(self.app), '--strict')
+        self.assertEqual(code, 3)
         self.assertIn('Branch: DETACHED', out)
 
     def test_ignore_and_tracked_protection(self) -> None:
+        # Missing all ignore rules
         (self.admin / '.gitignore').write_text('', encoding='utf-8')
         code, _, _ = self.checkpoint()
         self.assertEqual(code, 2)
 
-        (self.admin / '.gitignore').write_text(relay.DRAFT + '\n', encoding='utf-8')
-        code, _, err = self.checkpoint()
-        self.assertEqual(code, 0, err)
-        # Second checkpoint needs history dir ignored too
+        # Draft ignored, but PRIVATE_TMP_DIR NOT ignored -> refused (QC2-05)
+        (self.admin / '.gitignore').write_text(relay.DRAFT + '\n' + relay.HISTORY_DIR + '/\n', encoding='utf-8')
         code, _, err = self.checkpoint()
         self.assertEqual(code, 2)
         self.assertIn('not ignored', err)
 
-        # Restore gitignore and verify tracked draft refused
+        # Draft + TMP ignored, but HISTORY_DIR NOT ignored -> second checkpoint refused
+        (self.admin / '.gitignore').write_text(relay.DRAFT + '\n' + relay.PRIVATE_TMP_DIR + '/\n', encoding='utf-8')
+        code, _, err = self.checkpoint()
+        self.assertEqual(code, 0, err)
+        code, _, err = self.checkpoint('--expected-revision', '1')
+        self.assertEqual(code, 2)
+        self.assertIn('not ignored', err)
+
+        # Restore full gitignore and verify tracked draft refused
         (self.admin / '.gitignore').write_text(
-            relay.DRAFT + '\n' + relay.HISTORY_DIR + '/\n', encoding='utf-8'
+            relay.DRAFT + '\n' + relay.HISTORY_DIR + '/\n' + relay.PRIVATE_TMP_DIR + '/\n',
+            encoding='utf-8',
         )
         p = self.admin / relay.DRAFT
         p.write_text('tracked', encoding='utf-8')
         git(self.admin, 'add', '-f', relay.DRAFT)
-        code, _, _ = self.checkpoint()
+        code, _, _ = self.checkpoint('--expected-revision', '1')
         self.assertEqual(code, 2)
         self.assertEqual(p.read_text(encoding='utf-8'), 'tracked')
 
@@ -242,45 +254,48 @@ class RelayUnitTests(_BaseRelayTestCase):
         code, _, _ = self.checkpoint()
         self.assertEqual(code, 2)
 
-    def test_mocked_symlink_junction_reparse_and_traversal_refused(self) -> None:
-        # 1. Mocked draft symlink
-        with mock.patch.object(Path, 'is_symlink', autospec=True) as m_sym:
-            m_sym.side_effect = lambda self_p: self_p.name == 'PORTAL_HANDOFF.draft.md'
+    def test_narrow_helper_symlink_junction_reparse_and_traversal_refused(self) -> None:
+        """QC2-04: Mock narrow filesystem helpers on relay, never global os.name."""
+        # 1. Narrow draft symlink helper
+        with mock.patch.object(relay, '_is_symlink_path', side_effect=lambda p: p.name == 'PORTAL_HANDOFF.draft.md'):
             code, _, err = self.checkpoint()
             self.assertEqual(code, 2)
             self.assertIn('symlink/junction/reparse', err)
             self.assertFalse((self.admin / relay.DRAFT).exists())
 
-        # 2. Mocked .agent parent symlink
-        with mock.patch.object(Path, 'is_symlink', autospec=True) as m_sym:
-            m_sym.side_effect = lambda self_p: self_p.name == '.agent'
+        # 2. Narrow .agent parent symlink helper
+        with mock.patch.object(relay, '_is_symlink_path', side_effect=lambda p: p.name == '.agent'):
             code, _, err = self.checkpoint()
             self.assertEqual(code, 2)
             self.assertIn('symlink/junction/reparse', err)
 
-        # 3. Mocked NTFS junction (os.path.isjunction)
-        with mock.patch.object(os.path, 'isjunction', create=True, side_effect=lambda p: Path(p).name == '.agent'):
+        # 3. Narrow junction helper on private tmp dir
+        with mock.patch.object(relay, '_is_junction_path', side_effect=lambda p: p.name == 'PORTAL_HANDOFF.tmp'):
             code, _, err = self.checkpoint()
             self.assertEqual(code, 2)
             self.assertIn('symlink/junction/reparse', err)
 
-        # 4. Mocked Windows FILE_ATTRIBUTE_REPARSE_POINT via os.lstat
+        # 4. Narrow Windows reparse helper test (zero global os.name mutation!)
         fake_stat = mock.MagicMock()
         fake_stat.st_file_attributes = getattr(stat, 'FILE_ATTRIBUTE_REPARSE_POINT', 0x0400)
         real_lstat = os.lstat
 
-        def fake_lstat(path):
-            if Path(path).name == '.agent':
+        def fake_lstat(path: Path):
+            if path.name == '.agent':
                 return fake_stat
             return real_lstat(path)
 
         (self.admin / '.agent').mkdir(exist_ok=True)
-        with mock.patch.object(relay.os, 'name', 'nt'), mock.patch.object(relay.os, 'lstat', side_effect=fake_lstat):
+        with (
+            mock.patch.object(relay, '_is_nt_platform', return_value=True),
+            mock.patch.object(relay, '_lstat_path', side_effect=fake_lstat),
+        ):
+            self.assertTrue(relay._has_windows_reparse_attr(self.admin / '.agent'))
             code, _, err = self.checkpoint()
             self.assertEqual(code, 2)
             self.assertIn('symlink/junction/reparse', err)
 
-        # 5. Path traversal & Windows drive-relative path refusal in assert_contained_safe_path
+        # 5. Path traversal & Windows drive-relative path refusal
         with self.assertRaises(ValueError):
             relay.assert_contained_safe_path(self.admin, '../escape.md')
         with self.assertRaises(ValueError):
@@ -288,89 +303,21 @@ class RelayUnitTests(_BaseRelayTestCase):
         with self.assertRaises(ValueError):
             relay.assert_contained_safe_path(self.admin, 'C:drive_relative.md')
 
-    def test_stale_checkpoint_detection_app_head_draft_and_shared_edit(self) -> None:
-        code, _, err = self.checkpoint()
-        self.assertEqual(code, 0, err)
+    # --- QC2-01: Atomic concurrency, required expected-revision, legacy draft handling ---
 
-        # Uncommitted dirty edit in app after draft -> detected as working-tree drift
-        (self.app / 'README.md').write_text('uncommitted\n', encoding='utf-8')
-        code, out, _ = self.run_cmd('resume', '--app', str(self.app), '--strict')
-        self.assertEqual(code, 3)
-        self.assertIn('application working-tree status changed', out)
-
-        # Advance app HEAD -> both shared checkpoint AND local draft become stale
-        (self.app / 'README.md').write_text('v2\n', encoding='utf-8')
-        git(self.app, 'add', 'README.md')
-        git(self.app, 'commit', '-qm', 'advance app')
-        code, out, _ = self.run_cmd('resume', '--app', str(self.app), '--strict')
-        self.assertEqual(code, 3)
-        self.assertIn('differs from shared checkpoint app ref', out)
-        self.assertIn('Local draft is STALE: recorded app HEAD', out)
-
-        # Detached HEAD also flagged by --strict
-        git(self.app, 'checkout', '--detach', '-q', git(self.app, 'rev-parse', 'HEAD'))
-        code, out, _ = self.run_cmd('resume', '--app', str(self.app), '--strict')
-        self.assertEqual(code, 3)
-        self.assertIn('Application repository is on DETACHED HEAD', out)
-
-        # Modify docs/agent/PORTAL_HANDOFF.md uncommitted -> detected as dirty & stale
-        shared_p = self.admin / relay.SHARED
-        shared_p.write_text(shared_p.read_text(encoding='utf-8') + '\nExtra note.\n', encoding='utf-8')
-        code, out, _ = self.run_cmd('resume', '--app', str(self.app), '--strict')
-        self.assertEqual(code, 3)
-        self.assertIn('uncommitted local changes', out)
-        self.assertIn('docs/agent/PORTAL_HANDOFF.md content changed', out)
-
-    def test_stale_detection_diverged_admin_ancestor(self) -> None:
-        # Create an orphan/diverged commit whose SHA is placed in shared checkpoint, simulating diverged admin branch
-        git(self.admin, 'checkout', '--orphan', 'diverged-side')
-        (self.admin / 'side.txt').write_text('side\n', encoding='utf-8')
-        git(self.admin, 'add', 'side.txt')
-        git(self.admin, 'commit', '-qm', 'diverged root')
-        diverged_sha = git(self.admin, 'rev-parse', 'HEAD')
-        git(self.admin, 'checkout', '-q', 'main')
-
-        shared_p = self.admin / relay.SHARED
-        shared_p.write_text(
-            shared_p.read_text(encoding='utf-8').replace(self.admin_initial, diverged_sha),
-            encoding='utf-8',
-        )
-        git(self.admin, 'add', relay.SHARED)
-        git(self.admin, 'commit', '-qm', 'point shared ref to diverged commit')
-
-        code, out, _ = self.run_cmd('resume', '--app', str(self.app), '--strict')
-        self.assertEqual(code, 3)
-        self.assertIn('does not descend from shared checkpoint admin main ref', out)
-
-    def test_stale_detection_behind_local_tracking_ref(self) -> None:
-        bare = Path(self.tmp.name) / 'app_origin.git'
-        git(self.app, 'clone', '--bare', '-q', str(self.app), str(bare))
-        git(self.app, 'remote', 'add', 'origin', str(bare))
-        git(self.app, 'fetch', '-q', 'origin')
-        git(self.app, 'branch', '--set-upstream-to=origin/main', 'main')
-
-        # Advance bare origin via a second clone, then fetch locally (without pulling)
-        other = Path(self.tmp.name) / 'other_app'
-        git(self.app, 'clone', '-q', str(bare), str(other))
-        git(other, 'config', 'user.email', 'test@example.invalid')
-        git(other, 'config', 'user.name', 'Synthetic Test')
-        (other / 'README.md').write_text('remote update\n', encoding='utf-8')
-        git(other, 'add', 'README.md')
-        git(other, 'commit', '-qm', 'remote commit')
-        git(other, 'push', '-q', 'origin', 'main')
-        git(self.app, 'fetch', '-q', 'origin')
-
-        code, out, _ = self.run_cmd('resume', '--app', str(self.app), '--strict')
-        self.assertEqual(code, 3)
-        self.assertIn('is behind origin/main by 1 commit(s)', out)
-
-    def test_prevent_silent_overwrite_revision_and_backup_history(self) -> None:
+    def test_modern_checkpoint_requires_expected_revision_and_preserves_history(self) -> None:
         code, out1, err1 = self.checkpoint('--completed', 'First slice')
         self.assertEqual(code, 0, err1)
         self.assertIn('rev 1', out1)
         rev1_text = (self.admin / relay.DRAFT).read_text(encoding='utf-8')
 
-        # Expected revision mismatch refuses overwrite
+        # Omitting --expected-revision when replacing an existing modern checkpoint is REFUSED
+        code, _, err = self.checkpoint('--completed', 'Missing rev')
+        self.assertEqual(code, 2)
+        self.assertIn('requires --expected-revision 1', err)
+        self.assertEqual((self.admin / relay.DRAFT).read_text(encoding='utf-8'), rev1_text)
+
+        # Wrong expected revision is REFUSED
         code, _, err = self.checkpoint('--expected-revision', '99', '--completed', 'Bad rev')
         self.assertEqual(code, 2)
         self.assertIn('revision mismatch', err.lower())
@@ -385,10 +332,9 @@ class RelayUnitTests(_BaseRelayTestCase):
         backups = list((self.admin / relay.HISTORY_DIR).glob('PORTAL_HANDOFF.draft.rev1.*.md'))
         self.assertEqual(len(backups), 1)
         self.assertEqual(backups[0].read_text(encoding='utf-8'), rev1_text)
-        # Admin repo stays completely clean (both draft and history are gitignored)
         self.assertEqual(git(self.admin, 'status', '--porcelain'), '')
 
-    def test_legacy_v1_draft_preserved_without_silent_loss(self) -> None:
+    def test_legacy_draft_explicit_upgrade_and_malformed_revision_refused(self) -> None:
         draft_p = self.admin / relay.DRAFT
         draft_p.parent.mkdir(exist_ok=True)
         legacy_content = (
@@ -400,28 +346,44 @@ class RelayUnitTests(_BaseRelayTestCase):
         )
         draft_p.write_text(legacy_content, encoding='utf-8')
 
-        code, out, err = self.checkpoint('--completed', 'Upgraded to v1.1', agent='AgentA')
+        # Implicit replacement of legacy draft is refused
+        code, _, err = self.checkpoint('--completed', 'Implicit upgrade', agent='AgentA')
+        self.assertEqual(code, 2)
+        self.assertIn('legacy checkpoint', err.lower())
+        self.assertEqual(draft_p.read_text(encoding='utf-8'), legacy_content)
+
+        # Wrong expected-revision for legacy draft is refused
+        code, _, err = self.checkpoint('--expected-revision', '1', '--completed', 'Wrong rev', agent='AgentA')
+        self.assertEqual(code, 2)
+        self.assertIn('legacy', err.lower())
+
+        # Explicit --upgrade-legacy succeeds and archives legacy draft cleanly
+        code, out, err = self.checkpoint('--upgrade-legacy', '--completed', 'Explicit upgrade', agent='AgentA')
         self.assertEqual(code, 0, err)
         self.assertIn('rev 1', out)
-        backups = list((self.admin / relay.HISTORY_DIR).glob('PORTAL_HANDOFF.draft.rev0.*.md'))
+        backups = list((self.admin / relay.HISTORY_DIR).glob('PORTAL_HANDOFF.draft.legacy.*.md'))
         self.assertEqual(len(backups), 1)
         self.assertEqual(backups[0].read_text(encoding='utf-8'), legacy_content)
+
+        # Malformed Checkpoint revision fails closed
+        draft_p.write_text('Checkpoint revision: not-a-number\nAgent: AgentA\n', encoding='utf-8')
+        code, _, err = self.checkpoint('--expected-revision', '1', agent='AgentA')
+        self.assertEqual(code, 2)
+        self.assertIn('malformed', err.lower())
 
     def test_conflicting_agent_ownership_detection(self) -> None:
         code, _, err = self.checkpoint('--completed', 'Owned by AgentA', agent='AgentA')
         self.assertEqual(code, 0, err)
         rev1_text = (self.admin / relay.DRAFT).read_text(encoding='utf-8')
 
-        # Different agent refused without --confirm-handover
-        code, _, err = self.checkpoint('--completed', 'Hijack attempt', agent='AgentB')
+        code, _, err = self.checkpoint('--expected-revision', '1', '--completed', 'Hijack attempt', agent='AgentB')
         self.assertEqual(code, 2)
         self.assertIn('Conflicting local draft owner', err)
-        self.assertIn('do not provide distributed locking across computers', err)
+        self.assertIn('does not provide distributed locking across computers', err)
         self.assertEqual((self.admin / relay.DRAFT).read_text(encoding='utf-8'), rev1_text)
 
-        # With explicit --confirm-handover, AgentB takes over and AgentA's draft is archived
         code, out, err = self.checkpoint(
-            '--confirm-handover', '--completed', 'Approved handover', agent='AgentB'
+            '--expected-revision', '1', '--confirm-handover', '--completed', 'Approved handover', agent='AgentB'
         )
         self.assertEqual(code, 0, err)
         self.assertIn('rev 2', out)
@@ -432,6 +394,297 @@ class RelayUnitTests(_BaseRelayTestCase):
         self.assertEqual(len(backups), 1)
         self.assertEqual(backups[0].read_text(encoding='utf-8'), rev1_text)
 
+    def test_concurrent_writers_atomic_lock_one_wins_one_rejected(self) -> None:
+        """QC2-01: Two real OS subprocesses race on --expected-revision 1; exactly one succeeds."""
+        code, _, err = self.checkpoint('--completed', 'Base rev 1', agent='AgentA')
+        self.assertEqual(code, 0, err)
+        rev1_text = (self.admin / relay.DRAFT).read_text(encoding='utf-8')
+
+        gate_file = Path(self.tmp.name) / 'go.signal'
+        worker_code = (
+            'import importlib.util, pathlib, sys, time\n'
+            'file_p, admin_p, app_p, gate_p, label = sys.argv[1:6]\n'
+            'spec = importlib.util.spec_from_file_location("relay", file_p)\n'
+            'mod = importlib.util.module_from_spec(spec); spec.loader.exec_module(mod)\n'
+            'gate = pathlib.Path(gate_p)\n'
+            'while not gate.exists():\n'
+            '    time.sleep(0.01)\n'
+            'rc = mod.main([\n'
+            '    "checkpoint", "--app", app_p, "--agent", "AgentA", "--task", "G0-01",\n'
+            '    "--status", "paused", "--next", "Next " + label,\n'
+            '    "--expected-revision", "1", "--completed", "Writer " + label\n'
+            '], root=pathlib.Path(admin_p))\n'
+            'raise SystemExit(rc)\n'
+        )
+        p1 = subprocess.Popen(
+            [sys.executable, '-B', '-c', worker_code, str(FILE), str(self.admin), str(self.app), str(gate_file), 'W1'],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            encoding='utf-8',
+        )
+        p2 = subprocess.Popen(
+            [sys.executable, '-B', '-c', worker_code, str(FILE), str(self.admin), str(self.app), str(gate_file), 'W2'],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            encoding='utf-8',
+        )
+        time.sleep(0.15)
+        gate_file.write_text('go', encoding='utf-8')
+        out1, err1 = p1.communicate(timeout=30)
+        out2, err2 = p2.communicate(timeout=30)
+
+        results = sorted([(p1.returncode, out1, err1), (p2.returncode, out2, err2)], key=lambda r: r[0])
+        # Exactly one winner (exit 0) and one rejected conflicting writer (exit 2)
+        self.assertEqual([r[0] for r in results], [0, 2], f'Unexpected race results: {results}')
+        self.assertIn('rev 2', results[0][1])
+        self.assertIn('revision mismatch', results[1][2].lower())
+
+        final_draft = (self.admin / relay.DRAFT).read_text(encoding='utf-8')
+        self.assertIn('Checkpoint revision: 2', final_draft)
+        backups = list((self.admin / relay.HISTORY_DIR).glob('PORTAL_HANDOFF.draft.rev1.*.md'))
+        self.assertEqual(len(backups), 1)
+        self.assertEqual(backups[0].read_text(encoding='utf-8'), rev1_text)
+        # Lock file and temp dir remain completely gitignored
+        self.assertEqual(git(self.admin, 'status', '--porcelain'), '')
+
+    def test_lock_timeout_when_held_by_another_process(self) -> None:
+        """QC2-01: Holding the interprocess lock blocks a second process until clean timeout."""
+        with relay.local_checkpoint_lock(self.admin):
+            worker_code = (
+                'import importlib.util, pathlib, sys\n'
+                'file_p, admin_p, app_p = sys.argv[1:4]\n'
+                'spec = importlib.util.spec_from_file_location("relay", file_p)\n'
+                'mod = importlib.util.module_from_spec(spec); spec.loader.exec_module(mod)\n'
+                'mod.LOCK_TIMEOUT_SECONDS = 0.15\n'
+                'rc = mod.main([\n'
+                '    "checkpoint", "--app", app_p, "--agent", "AgentA", "--task", "G0-01",\n'
+                '    "--status", "paused", "--next", "Blocked by lock"\n'
+                '], root=pathlib.Path(admin_p))\n'
+                'raise SystemExit(rc)\n'
+            )
+            res = subprocess.run(
+                [sys.executable, '-B', '-c', worker_code, str(FILE), str(self.admin), str(self.app)],
+                capture_output=True,
+                text=True,
+                encoding='utf-8',
+                timeout=15,
+                check=False,
+            )
+        self.assertEqual(res.returncode, 2)
+        self.assertIn('Timed out waiting for local checkpoint lock', res.stderr)
+        self.assertIn('does not provide distributed locking across computers', res.stderr)
+
+    # --- QC2-02: Content-level stale detection ---
+
+    def test_content_level_stale_dirty_tracked_file_modified_twice(self) -> None:
+        (self.app / 'README.md').write_text('secret-body-v1\n', encoding='utf-8')
+        code, _, err = self.checkpoint('--completed', 'Captured dirty v1')
+        self.assertEqual(code, 0, err)
+        draft_text = (self.admin / relay.DRAFT).read_text(encoding='utf-8')
+        self.assertIn('Worktree content fingerprint: sha256:', draft_text)
+        self.assertNotIn('secret-body-v1', draft_text)
+        self.assertNotIn('@@', draft_text)
+
+        # Verified clean immediately after checkpoint
+        code, _, err = self.run_cmd('resume', '--app', str(self.app), '--strict')
+        self.assertEqual(code, 0, err)
+
+        # Modify the SAME already-dirty tracked file again -> porcelain stays " M README.md"
+        (self.app / 'README.md').write_text('secret-body-v2\n', encoding='utf-8')
+        self.assertEqual(git(self.app, 'status', '--short'), ' M README.md')
+        code, out, _ = self.run_cmd('resume', '--app', str(self.app), '--strict')
+        self.assertEqual(code, 3)
+        self.assertIn('application working-tree file contents changed', out)
+
+    def test_content_level_stale_existing_untracked_file_modified(self) -> None:
+        note = self.app / 'notes_local.txt'
+        note.write_text('untracked-payload-1\n', encoding='utf-8')
+        code, _, err = self.checkpoint('--completed', 'Captured untracked v1')
+        self.assertEqual(code, 0, err)
+        draft_text = (self.admin / relay.DRAFT).read_text(encoding='utf-8')
+        self.assertNotIn('untracked-payload-1', draft_text)
+
+        code, _, err = self.run_cmd('resume', '--app', str(self.app), '--strict')
+        self.assertEqual(code, 0, err)
+
+        # Change contents of the EXISTING untracked file -> porcelain stays "?? notes_local.txt"
+        note.write_text('untracked-payload-2\n', encoding='utf-8')
+        self.assertEqual(git(self.app, 'status', '--short'), '?? notes_local.txt')
+        code, out, _ = self.run_cmd('resume', '--app', str(self.app), '--strict')
+        self.assertEqual(code, 3)
+        self.assertIn('application working-tree file contents changed', out)
+
+    def test_content_level_stale_staged_file_modified_twice(self) -> None:
+        (self.app / 'README.md').write_text('staged-1\n', encoding='utf-8')
+        git(self.app, 'add', 'README.md')
+        code, _, err = self.checkpoint('--completed', 'Captured staged v1')
+        self.assertEqual(code, 0, err)
+        code, _, err = self.run_cmd('resume', '--app', str(self.app), '--strict')
+        self.assertEqual(code, 0, err)
+
+        (self.app / 'README.md').write_text('staged-2\n', encoding='utf-8')
+        git(self.app, 'add', 'README.md')
+        self.assertEqual(git(self.app, 'status', '--short'), 'M  README.md')
+        code, out, _ = self.run_cmd('resume', '--app', str(self.app), '--strict')
+        self.assertEqual(code, 3)
+        self.assertIn('application working-tree file contents changed', out)
+
+    def test_unreadable_or_unverifiable_file_fails_closed(self) -> None:
+        (self.app / 'locked_note.txt').write_text('private\n', encoding='utf-8')
+        with mock.patch.object(relay, '_hash_file_bytes', side_effect=PermissionError('access denied')):
+            code, out, _ = self.run_cmd('resume', '--app', str(self.app), '--strict')
+        self.assertEqual(code, 3)
+        self.assertIn('UNVERIFIABLE', out)
+        self.assertIn('unreadable or unverifiable untracked file(s)', out)
+        self.assertNotIn('private', out)
+
+    # --- QC2-03: Fail-closed verification & 3-state ancestry ---
+
+    def test_fail_closed_missing_and_malformed_required_refs(self) -> None:
+        shared_p = self.admin / relay.SHARED
+        orig = shared_p.read_text(encoding='utf-8')
+
+        # 1. Malformed short SHA -> fails closed under --strict
+        shared_p.write_text(orig.replace(self.app_head, self.app_head[:7]), encoding='utf-8')
+        git(self.admin, 'add', relay.SHARED)
+        git(self.admin, 'commit', '-qm', 'malformed app sha')
+        code, out, _ = self.run_cmd('resume', '--app', str(self.app), '--strict')
+        self.assertEqual(code, 3)
+        self.assertIn('malformed Portal app inspected commit SHA', out)
+
+        # 2. Missing admin inspected ref -> fails closed under --strict
+        no_admin_ref = '\n'.join(l for l in orig.splitlines() if 'LK-FEB admin' not in l) + '\n'
+        shared_p.write_text(no_admin_ref, encoding='utf-8')
+        git(self.admin, 'add', relay.SHARED)
+        git(self.admin, 'commit', '-qm', 'missing admin sha')
+        code, out, _ = self.run_cmd('resume', '--app', str(self.app), '--strict')
+        self.assertEqual(code, 3)
+        self.assertIn('missing required LK-FEB admin inspected commit SHA', out)
+
+        # 3. Missing refs/remotes/origin/main -> fails closed under --strict
+        shared_p.write_text(orig, encoding='utf-8')
+        git(self.admin, 'add', relay.SHARED)
+        git(self.admin, 'commit', '-qm', 'restore valid refs')
+        git(self.app, 'update-ref', '-d', 'refs/remotes/origin/main')
+        code, out, _ = self.run_cmd('resume', '--app', str(self.app), '--strict')
+        self.assertEqual(code, 3)
+        self.assertIn('refs/remotes/origin/main is missing', out)
+
+    def test_fail_closed_distinguishes_verified_diverged_and_unknown_ancestry(self) -> None:
+        # 1. Verified ancestry
+        self.assertEqual(relay.check_ancestry(self.admin, self.admin_initial, 'HEAD'), 'verified')
+
+        # 2. Diverged ancestry (real orphan commit in local object DB)
+        git(self.admin, 'checkout', '--orphan', 'diverged-side')
+        (self.admin / 'side.txt').write_text('side\n', encoding='utf-8')
+        git(self.admin, 'add', 'side.txt')
+        git(self.admin, 'commit', '-qm', 'diverged root')
+        diverged_sha = git(self.admin, 'rev-parse', 'HEAD')
+        git(self.admin, 'checkout', '-q', 'main')
+
+        self.assertEqual(relay.check_ancestry(self.admin, diverged_sha, 'HEAD'), 'diverged')
+        shared_p = self.admin / relay.SHARED
+        orig = shared_p.read_text(encoding='utf-8')
+        shared_p.write_text(orig.replace(self.admin_initial, diverged_sha), encoding='utf-8')
+        git(self.admin, 'add', relay.SHARED)
+        git(self.admin, 'commit', '-qm', 'point to diverged')
+        code, out, _ = self.run_cmd('resume', '--app', str(self.app), '--strict')
+        self.assertEqual(code, 3)
+        self.assertIn('Admin ancestry vs shared ref: DIVERGED', out)
+        self.assertIn('DIVERGED: Admin HEAD', out)
+
+        # 3. Unknown ancestry (40-char SHA absent from local Git object DB) -> fail closed!
+        missing_sha = 'f' * 40
+        self.assertEqual(relay.check_ancestry(self.admin, missing_sha, 'HEAD'), 'unknown')
+        shared_p.write_text(orig.replace(self.admin_initial, missing_sha), encoding='utf-8')
+        git(self.admin, 'add', relay.SHARED)
+        git(self.admin, 'commit', '-qm', 'point to unknown sha')
+        code, out, _ = self.run_cmd('resume', '--app', str(self.app), '--strict')
+        self.assertEqual(code, 3)
+        self.assertIn('Admin ancestry vs shared ref: UNKNOWN', out)
+        self.assertIn('UNKNOWN ANCESTRY', out)
+
+    def test_stale_detection_app_head_draft_shared_edit_and_upstream_behind(self) -> None:
+        code, _, err = self.checkpoint()
+        self.assertEqual(code, 0, err)
+
+        # Advance app HEAD
+        (self.app / 'README.md').write_text('v2\n', encoding='utf-8')
+        git(self.app, 'add', 'README.md')
+        git(self.app, 'commit', '-qm', 'advance app')
+        code, out, _ = self.run_cmd('resume', '--app', str(self.app), '--strict')
+        self.assertEqual(code, 3)
+        self.assertIn('differs from shared checkpoint app ref', out)
+        self.assertIn('Local draft is STALE: recorded application HEAD', out)
+
+        # Uncommitted shared checkpoint edit
+        shared_p = self.admin / relay.SHARED
+        shared_p.write_text(shared_p.read_text(encoding='utf-8') + '\nExtra note.\n', encoding='utf-8')
+        code, out, _ = self.run_cmd('resume', '--app', str(self.app), '--strict')
+        self.assertEqual(code, 3)
+        self.assertIn('uncommitted local changes', out)
+        self.assertIn('docs/agent/PORTAL_HANDOFF.md content changed', out)
+
+    def test_stale_detection_behind_local_tracking_ref(self) -> None:
+        bare = Path(self.tmp.name) / 'app_origin.git'
+        git(self.app, 'clone', '--bare', '-q', str(self.app), str(bare))
+        git(self.app, 'remote', 'add', 'origin', str(bare))
+        git(self.app, 'fetch', '-q', 'origin')
+        git(self.app, 'branch', '--set-upstream-to=origin/main', 'main')
+
+        other = Path(self.tmp.name) / 'other_app'
+        git(self.app, 'clone', '-q', str(bare), str(other))
+        git(other, 'config', 'user.email', 'test@example.invalid')
+        git(other, 'config', 'user.name', 'Synthetic Test')
+        (other / 'README.md').write_text('remote update\n', encoding='utf-8')
+        git(other, 'add', 'README.md')
+        git(other, 'commit', '-qm', 'remote commit')
+        git(other, 'push', '-q', 'origin', 'main')
+        git(self.app, 'fetch', '-q', 'origin')
+
+        code, out, _ = self.run_cmd('resume', '--app', str(self.app), '--strict')
+        self.assertEqual(code, 3)
+        self.assertIn('is behind origin/main by 1 commit(s)', out)
+
+    # --- QC2-05: Private temp directory & interrupted write preservation ---
+
+    def test_interrupted_write_and_replace_preserves_checkpoint_and_git_clean(self) -> None:
+        code, _, err = self.checkpoint('--completed', 'Stable rev 1')
+        self.assertEqual(code, 0, err)
+        rev1_text = (self.admin / relay.DRAFT).read_text(encoding='utf-8')
+
+        # 1. Interrupted during fsync/write -> existing rev 1 preserved, zero stray temp files, git clean
+        with mock.patch.object(relay.os, 'fsync', side_effect=OSError('simulated disk interruption')):
+            code, _, _ = self.checkpoint('--expected-revision', '1', '--completed', 'Failed rev 2')
+        self.assertEqual(code, 2)
+        self.assertEqual((self.admin / relay.DRAFT).read_text(encoding='utf-8'), rev1_text)
+        self.assertEqual(list((self.admin / relay.PRIVATE_TMP_DIR).glob('ckpt_*.tmp')), [])
+        self.assertEqual(git(self.admin, 'status', '--porcelain'), '')
+
+        # 2. Interrupted during final os.replace on draft -> rev 1 preserved, git clean
+        real_replace = os.replace
+
+        def fail_on_draft(src, dst):
+            if Path(dst).name == 'PORTAL_HANDOFF.draft.md':
+                raise OSError('simulated replace interruption')
+            return real_replace(src, dst)
+
+        with mock.patch.object(relay.os, 'replace', side_effect=fail_on_draft):
+            code, _, _ = self.checkpoint('--expected-revision', '1', '--completed', 'Failed replace')
+        self.assertEqual(code, 2)
+        self.assertEqual((self.admin / relay.DRAFT).read_text(encoding='utf-8'), rev1_text)
+        self.assertEqual(list((self.admin / relay.PRIVATE_TMP_DIR).glob('ckpt_*.tmp')), [])
+        self.assertEqual(git(self.admin, 'status', '--porcelain'), '')
+
+        # 3. Even if a hard crash leaves a temp artifact in PRIVATE_TMP_DIR, it stays strictly gitignored
+        orphan = self.admin / relay.PRIVATE_TMP_DIR / 'ckpt_crash_recovery.tmp'
+        orphan.write_text('partial private checkpoint\n', encoding='utf-8')
+        self.assertEqual(git(self.admin, 'status', '--porcelain'), '')
+
+    # --- Privacy lint & administrative workflow preservation ---
+
     def test_lint_shared_clean_on_real_repo_docs(self) -> None:
         for rel in ('docs/agent/PORTAL_HANDOFF.md', 'docs/agent/PORTAL_SPEC_INDEX.md'):
             code, out, err = self.run_cmd('lint-shared', '--file', rel, root=REPO_ROOT)
@@ -440,7 +693,6 @@ class RelayUnitTests(_BaseRelayTestCase):
             self.assertIn('PASS: 0 heuristic findings', out)
 
     def test_lint_shared_detects_sensitive_data_without_echoing_secrets(self) -> None:
-        # Build synthetic secret-like fixtures dynamically so no literal token/key pattern sits in source
         priv_hdr = '-----BEGIN ' + 'PRIVATE KEY-----'
         secret_tok = 'ghp_' + '0123456789abcdef' * 2
         fake_jwt = 'eyJhbGciOiJIUzI1NiJ9.' + 'eyJzdWIiOiIwIn0.' + 'syntheticSig1234567890'
@@ -480,12 +732,10 @@ class RelayUnitTests(_BaseRelayTestCase):
             'PRIVATE_MARKER',
         ):
             self.assertIn(expected_rule, out)
-        # Never echo actual secrets verbatim in lint output
         self.assertNotIn(secret_tok, out)
         self.assertNotIn(fake_jwt, out)
         self.assertNotIn('SynthPass99', out)
 
-        # Path escape & drive-relative path refused
         code, _, _ = self.run_cmd('lint-shared', '--file', '../outside.md')
         self.assertEqual(code, 2)
         code, _, _ = self.run_cmd('lint-shared', '--file', 'C:relative.md')
@@ -559,7 +809,6 @@ class RelayFilesystemIntegrationTests(_BaseRelayTestCase):
             self.assertIn('symlink/junction/reparse', err)
             self.assertEqual(list(outside.iterdir()), [])
         finally:
-            # Remove junction safely without deleting target contents
             subprocess.run(['cmd', '/c', 'rmdir', str(link)], capture_output=True, check=False)
 
     def test_real_os_symlink_file_refused(self) -> None:

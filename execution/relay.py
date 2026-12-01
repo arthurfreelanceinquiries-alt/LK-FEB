@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
-"""Read-only Git inspection, stale/ownership checks, privacy pre-lint, and local ignored handoff checkpoints."""
+"""Read-only Git inspection, fail-closed stale/content verification, local interprocess locking, privacy pre-lint, and private ignored handoff checkpoints."""
 from __future__ import annotations
 
 import argparse
+import contextlib
 import datetime as dt
 import hashlib
 import os
@@ -10,21 +11,24 @@ from pathlib import Path
 import re
 import stat
 import subprocess
-import sys
 import tempfile
+import time
 
 ROOT = Path(__file__).resolve().parents[1]
 DRAFT = '.agent/PORTAL_HANDOFF.draft.md'
 HISTORY_DIR = '.agent/PORTAL_HANDOFF.history'
+PRIVATE_TMP_DIR = '.agent/PORTAL_HANDOFF.tmp'
+LOCK_FILE = f'{PRIVATE_TMP_DIR}/checkpoint.lock'
 SHARED = 'docs/agent/PORTAL_HANDOFF.md'
 GIT_TIMEOUT_SECONDS = 15
+LOCK_TIMEOUT_SECONDS = 10.0
 
-SHA40_RE = re.compile(r'\b([0-9a-f]{40})\b')
-SHARED_ADMIN_SHA_RE = re.compile(
-    r'LK-FEB\s+admin\s+\S+\s+inspected:\s*([0-9a-f]{40})\b', re.IGNORECASE
+SHA40_EXACT_RE = re.compile(r'^[0-9a-f]{40}$')
+SHARED_ADMIN_LINE_RE = re.compile(
+    r'^\s*[-*]?\s*LK-FEB\s+admin\s+(\S+)\s+inspected:\s*(.*)$', re.IGNORECASE
 )
-SHARED_APP_SHA_RE = re.compile(
-    r'Portal\s+app\s+\S+\s+inspected:\s*([0-9a-f]{40})\b', re.IGNORECASE
+SHARED_APP_LINE_RE = re.compile(
+    r'^\s*[-*]?\s*Portal\s+app\s+(\S+)\s+inspected:\s*(.*)$', re.IGNORECASE
 )
 
 LINT_RULES: list[tuple[str, re.Pattern[str], str]] = [
@@ -146,6 +150,21 @@ def git_run(root: Path, *args: str, timeout: int = GIT_TIMEOUT_SECONDS) -> subpr
         raise ValueError(f'Git execution failed: {" ".join(args)}') from exc
 
 
+def git_run_bytes(root: Path, *args: str, timeout: int = GIT_TIMEOUT_SECONDS) -> subprocess.CompletedProcess[bytes]:
+    try:
+        return subprocess.run(
+            ['git', '-C', str(root), *args],
+            capture_output=True,
+            env=_git_env(),
+            timeout=timeout,
+            check=False,
+        )
+    except subprocess.TimeoutExpired as exc:
+        raise ValueError(f'Git inspection timed out: {" ".join(args)}') from exc
+    except OSError as exc:
+        raise ValueError(f'Git execution failed: {" ".join(args)}') from exc
+
+
 def git(root: Path, *args: str, preserve_leading: bool = False) -> str:
     result = git_run(root, *args)
     if result.returncode != 0:
@@ -170,25 +189,48 @@ def same_path(a: Path, b: Path) -> bool:
         return os.path.normcase(str(a.resolve())) == os.path.normcase(str(b.resolve()))
 
 
-def is_reparse_or_symlink(path: Path) -> bool:
-    if path.is_symlink():
-        return True
+def _is_nt_platform() -> bool:
+    return os.name == 'nt'
+
+
+def _is_symlink_path(path: Path) -> bool:
+    return path.is_symlink()
+
+
+def _is_junction_path(path: Path) -> bool:
     isjunction = getattr(os.path, 'isjunction', None)
     if callable(isjunction):
         try:
-            if isjunction(path):
-                return True
+            return bool(isjunction(path))
         except OSError:
-            pass
+            return False
+    return False
+
+
+def _lstat_path(path: Path):
+    return os.lstat(path)
+
+
+def _has_windows_reparse_attr(path: Path) -> bool:
+    if not _is_nt_platform():
+        return False
     try:
-        st = os.lstat(path)
+        st = _lstat_path(path)
     except FileNotFoundError:
         return False
     except OSError:
         return True
     file_attrs = getattr(st, 'st_file_attributes', 0)
     reparse_flag = getattr(stat, 'FILE_ATTRIBUTE_REPARSE_POINT', 0x0400)
-    if os.name == 'nt' and (file_attrs & reparse_flag):
+    return bool(file_attrs & reparse_flag)
+
+
+def is_reparse_or_symlink(path: Path) -> bool:
+    if _is_symlink_path(path):
+        return True
+    if _is_junction_path(path):
+        return True
+    if _has_windows_reparse_attr(path):
         return True
     return False
 
@@ -221,6 +263,158 @@ def assert_gitignored_untracked(root: Path, rel_path: str) -> None:
     check = git_run(root, 'check-ignore', '-q', '--', rel_path)
     if check.returncode != 0:
         raise ValueError(f'Path is not ignored; install .gitignore rule first: {rel_path}')
+
+
+def ensure_private_tmp_dir(root: Path) -> Path:
+    """Validate and ensure the gitignored private temp/lock directory exists safely."""
+    tmp_dir = assert_contained_safe_path(root, PRIVATE_TMP_DIR)
+    assert_gitignored_untracked(root, f'{PRIVATE_TMP_DIR}/probe.tmp')
+    tmp_dir.mkdir(parents=True, exist_ok=True)
+    # Re-verify after creation
+    assert_contained_safe_path(root, PRIVATE_TMP_DIR)
+    assert_gitignored_untracked(root, f'{PRIVATE_TMP_DIR}/probe.tmp')
+    return tmp_dir
+
+
+@contextlib.contextmanager
+def local_checkpoint_lock(root: Path, timeout_seconds: float = LOCK_TIMEOUT_SECONDS):
+    """Cross-platform local interprocess lock (NOT a distributed lock across computers)."""
+    tmp_dir = ensure_private_tmp_dir(root)
+    lock_path = assert_contained_safe_path(root, LOCK_FILE)
+    assert_gitignored_untracked(root, LOCK_FILE)
+    flags = os.O_CREAT | os.O_RDWR
+    if hasattr(os, 'O_NOFOLLOW'):
+        flags |= os.O_NOFOLLOW
+    fd = os.open(str(lock_path), flags, 0o600)
+    locked = False
+    try:
+        deadline = time.monotonic() + timeout_seconds
+        while True:
+            try:
+                if os.name == 'nt':
+                    import msvcrt
+
+                    os.lseek(fd, 0, os.SEEK_SET)
+                    msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
+                else:
+                    import fcntl
+
+                    fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                locked = True
+                break
+            except (OSError, BlockingIOError):
+                if time.monotonic() >= deadline:
+                    raise ValueError(
+                        'Timed out waiting for local checkpoint lock; another local process may be writing '
+                        '(note: local locking does not provide distributed locking across computers).'
+                    )
+                time.sleep(0.02)
+        yield tmp_dir
+    finally:
+        if locked:
+            try:
+                if os.name == 'nt':
+                    import msvcrt
+
+                    os.lseek(fd, 0, os.SEEK_SET)
+                    msvcrt.locking(fd, msvcrt.LK_UNLCK, 1)
+                else:
+                    import fcntl
+
+                    fcntl.flock(fd, fcntl.LOCK_UN)
+            except OSError:
+                pass
+        os.close(fd)
+
+
+def _hash_file_bytes(path: Path) -> str:
+    h = hashlib.sha256()
+    with path.open('rb') as f:
+        while True:
+            chunk = f.read(65536)
+            if not chunk:
+                break
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def compute_worktree_fingerprint(root: Path, status_raw: str) -> dict:
+    """Compute a deterministic content fingerprint without storing diffs or file contents."""
+    reasons: list[str] = []
+
+    try:
+        staged_res = git_run_bytes(root, 'diff', '--cached', '--binary', '--no-ext-diff', '--no-textconv')
+    except ValueError:
+        staged_res = None
+    if staged_res is None or staged_res.returncode != 0:
+        reasons.append('staged diff unverifiable')
+        staged_digest = ''
+    else:
+        staged_digest = hashlib.sha256(staged_res.stdout).hexdigest()
+
+    try:
+        unstaged_res = git_run_bytes(root, 'diff', '--binary', '--no-ext-diff', '--no-textconv')
+    except ValueError:
+        unstaged_res = None
+    if unstaged_res is None or unstaged_res.returncode != 0:
+        reasons.append('unstaged diff unverifiable')
+        unstaged_digest = ''
+    else:
+        unstaged_digest = hashlib.sha256(unstaged_res.stdout).hexdigest()
+
+    try:
+        untracked_res = git_run_bytes(root, 'ls-files', '--others', '--exclude-standard', '-z')
+    except ValueError:
+        untracked_res = None
+    untracked_hasher = hashlib.sha256()
+    unreadable_count = 0
+    if untracked_res is None or untracked_res.returncode != 0:
+        reasons.append('untracked file list unverifiable')
+    else:
+        rel_items = sorted(p for p in untracked_res.stdout.split(b'\x00') if p)
+        root_resolved = root.resolve()
+        for rel_bytes in rel_items:
+            rel_str = rel_bytes.decode('utf-8', errors='surrogateescape')
+            try:
+                target = root_resolved / rel_str
+                if is_reparse_or_symlink(target):
+                    try:
+                        link_target = os.readlink(target)
+                        untracked_hasher.update(
+                            b'LINK:' + rel_bytes + b'\x00' + link_target.encode('utf-8', errors='surrogateescape') + b'\n'
+                        )
+                    except OSError:
+                        unreadable_count += 1
+                else:
+                    if not target.resolve().is_relative_to(root_resolved):
+                        unreadable_count += 1
+                        continue
+                    file_digest = _hash_file_bytes(target)
+                    untracked_hasher.update(b'FILE:' + rel_bytes + b'\x00' + file_digest.encode('ascii') + b'\n')
+            except OSError:
+                unreadable_count += 1
+
+    if unreadable_count > 0:
+        reasons.append(f'{unreadable_count} unreadable or unverifiable untracked file(s)')
+
+    if reasons:
+        reason_text = '; '.join(reasons)
+        return {
+            'verifiable': False,
+            'value': f'UNVERIFIABLE ({reason_text})',
+            'reason': reason_text,
+        }
+
+    combined = hashlib.sha256()
+    combined.update(b'STATUS:\n' + status_raw.encode('utf-8', errors='replace') + b'\n')
+    combined.update(b'STAGED:' + staged_digest.encode('ascii') + b'\n')
+    combined.update(b'UNSTAGED:' + unstaged_digest.encode('ascii') + b'\n')
+    combined.update(b'UNTRACKED:' + untracked_hasher.hexdigest().encode('ascii') + b'\n')
+    return {
+        'verifiable': True,
+        'value': f'sha256:{combined.hexdigest()}',
+        'reason': None,
+    }
 
 
 def inspect(root: Path) -> dict:
@@ -261,12 +455,14 @@ def inspect(root: Path) -> dict:
         if SHARED in candidates:
             shared_dirty = True
             break
+    fingerprint = compute_worktree_fingerprint(root, status_raw)
     return {
         'root': root,
         'head': head,
         'branch': branch,
         'status': status_raw if status_raw else '(clean)',
         'dirty': bool(status_raw),
+        'fingerprint': fingerprint,
         'recent_commits': recent_commits,
         'upstream_ref': upstream_ref,
         'upstream_sha': upstream_sha,
@@ -275,6 +471,13 @@ def inspect(root: Path) -> dict:
         'origin_main_sha': origin_main_sha,
         'shared_dirty': shared_dirty,
     }
+
+
+def _parse_ref_field(raw_val: str) -> tuple[str, str | None]:
+    cleaned = raw_val.strip().rstrip('.').strip()
+    if SHA40_EXACT_RE.fullmatch(cleaned):
+        return 'valid', cleaned
+    return 'malformed', None
 
 
 def parse_shared_checkpoint(shared_path: Path) -> dict:
@@ -286,30 +489,48 @@ def parse_shared_checkpoint(shared_path: Path) -> dict:
         'status': None,
         'owner': None,
         'updated': None,
+        'admin_ref_state': 'missing',
         'admin_main_sha': None,
+        'app_ref_state': 'missing',
         'app_main_sha': None,
     }
     for line in text.splitlines():
         if line.startswith('Task:'):
-            meta['task'] = line.split(':', 1)[1].strip()
+            val = line.split(':', 1)[1].strip()
+            meta['task'] = val if val else None
         elif line.startswith('Status:'):
             meta['status'] = line.split(':', 1)[1].strip()
         elif line.startswith('Owner / active writer:'):
             meta['owner'] = line.split(':', 1)[1].strip()
         elif line.startswith('Updated:'):
             meta['updated'] = line.split(':', 1)[1].strip()
-    m_admin = SHARED_ADMIN_SHA_RE.search(text)
-    if m_admin:
-        meta['admin_main_sha'] = m_admin.group(1)
-    m_app = SHARED_APP_SHA_RE.search(text)
-    if m_app:
-        meta['app_main_sha'] = m_app.group(1)
+        else:
+            m_admin = SHARED_ADMIN_LINE_RE.match(line)
+            if m_admin:
+                state, sha = _parse_ref_field(m_admin.group(2))
+                if meta['admin_ref_state'] == 'missing':
+                    meta['admin_ref_state'] = state
+                    meta['admin_main_sha'] = sha
+                elif meta['admin_main_sha'] != sha:
+                    meta['admin_ref_state'] = 'malformed'
+                    meta['admin_main_sha'] = None
+            m_app = SHARED_APP_LINE_RE.match(line)
+            if m_app:
+                state, sha = _parse_ref_field(m_app.group(2))
+                if meta['app_ref_state'] == 'missing':
+                    meta['app_ref_state'] = state
+                    meta['app_main_sha'] = sha
+                elif meta['app_main_sha'] != sha:
+                    meta['app_ref_state'] = 'malformed'
+                    meta['app_main_sha'] = None
     return meta
 
 
 def parse_draft_checkpoint(draft_path: Path) -> dict:
     text = draft_path.read_text(encoding='utf-8')
     meta: dict[str, object] = {
+        'has_revision': False,
+        'malformed_revision': False,
         'revision': 0,
         'agent': None,
         'task': None,
@@ -320,9 +541,11 @@ def parse_draft_checkpoint(draft_path: Path) -> dict:
         'admin_head': None,
         'admin_branch': None,
         'admin_status': None,
+        'admin_fingerprint': None,
         'app_head': None,
         'app_branch': None,
         'app_status': None,
+        'app_fingerprint': None,
         'raw': text,
     }
     section = None
@@ -353,9 +576,12 @@ def parse_draft_checkpoint(draft_path: Path) -> dict:
             continue
         if section is None:
             if line.startswith('Checkpoint revision:'):
+                meta['has_revision'] = True
                 val = line.split(':', 1)[1].strip()
-                if val.isdigit():
+                if val.isdigit() and int(val) >= 1:
                     meta['revision'] = int(val)
+                else:
+                    meta['malformed_revision'] = True
             elif line.startswith('Agent:'):
                 meta['agent'] = line.split(':', 1)[1].strip()
             elif line.startswith('Task:'):
@@ -374,22 +600,40 @@ def parse_draft_checkpoint(draft_path: Path) -> dict:
                 meta[f'{prefix}_head'] = line.split(':', 1)[1].strip()
             elif line.startswith('Branch:'):
                 meta[f'{prefix}_branch'] = line.split(':', 1)[1].strip()
+            elif line.startswith('Worktree content fingerprint:'):
+                meta[f'{prefix}_fingerprint'] = line.split(':', 1)[1].strip()
             elif line.startswith('Local status (not for public sharing):'):
                 expecting_status_fence = True
     return meta
 
 
-def is_ancestor(root: Path, ancestor_sha: str, descendant_ref: str = 'HEAD') -> bool | None:
+def check_ancestry(root: Path, ancestor_sha: str | None, descendant_ref: str = 'HEAD') -> str:
+    """Return 'verified', 'diverged', or 'unknown' (fail-closed)."""
+    if not ancestor_sha or not SHA40_EXACT_RE.fullmatch(ancestor_sha):
+        return 'unknown'
+    obj_type = git_optional(root, 'cat-file', '-t', ancestor_sha)
+    if obj_type != 'commit':
+        return 'unknown'
     res = git_run(root, 'merge-base', '--is-ancestor', ancestor_sha, descendant_ref)
     if res.returncode == 0:
-        return True
+        return 'verified'
     if res.returncode == 1:
-        return False
-    return None
+        return 'diverged'
+    return 'unknown'
 
 
-def detect_staleness(admin: dict, app: dict, shared_meta: dict, draft_meta: dict | None) -> list[str]:
+def detect_staleness(admin: dict, app: dict, shared_meta: dict, draft_meta: dict | None) -> tuple[list[str], dict[str, str]]:
     warnings: list[str] = []
+    summary = {
+        'admin_ancestry': 'unknown',
+        'app_ancestry': 'unknown',
+        'admin_fingerprint': admin['fingerprint']['value'],
+        'app_fingerprint': app['fingerprint']['value'],
+    }
+
+    if not shared_meta['task']:
+        warnings.append('VERIFICATION FAILED: Shared checkpoint is missing required Task field.')
+
     if admin['branch'] == 'DETACHED':
         warnings.append('Admin repository is on DETACHED HEAD; verify intended relay branch.')
     if app['branch'] == 'DETACHED':
@@ -398,70 +642,161 @@ def detect_staleness(admin: dict, app: dict, shared_meta: dict, draft_meta: dict
         warnings.append(
             f'Shared checkpoint {SHARED} has uncommitted local changes; reconcile before publishing.'
         )
-    if shared_meta['app_main_sha'] and app['head'] != shared_meta['app_main_sha']:
+
+    # Admin required commit reference (fail-closed)
+    if shared_meta['admin_ref_state'] == 'missing':
         warnings.append(
-            f"App HEAD ({app['head']}) differs from shared checkpoint app ref ({shared_meta['app_main_sha']})."
+            'VERIFICATION FAILED: Shared checkpoint is missing required LK-FEB admin inspected commit SHA.'
         )
-    if shared_meta['admin_main_sha']:
-        if admin['origin_main_sha'] and admin['origin_main_sha'] != shared_meta['admin_main_sha']:
+    elif shared_meta['admin_ref_state'] == 'malformed':
+        warnings.append(
+            'VERIFICATION FAILED: Shared checkpoint has malformed LK-FEB admin inspected commit SHA.'
+        )
+    else:
+        admin_sha = shared_meta['admin_main_sha']
+        anc = check_ancestry(admin['root'], admin_sha, 'HEAD')
+        summary['admin_ancestry'] = anc
+        if anc == 'diverged':
             warnings.append(
-                f"Local admin origin/main ({admin['origin_main_sha']}) differs from shared checkpoint admin main ref ({shared_meta['admin_main_sha']})."
+                f"DIVERGED: Admin HEAD ({admin['head']}) does not descend from shared checkpoint admin ref ({admin_sha})."
             )
-        anc = is_ancestor(admin['root'], shared_meta['admin_main_sha'], 'HEAD')
-        if anc is False:
+        elif anc == 'unknown':
             warnings.append(
-                f"Admin HEAD ({admin['head']}) does not descend from shared checkpoint admin main ref ({shared_meta['admin_main_sha']}); branch may have diverged."
+                f'VERIFICATION FAILED (UNKNOWN ANCESTRY): Shared checkpoint admin ref ({admin_sha}) is not verifiable in local admin repository.'
             )
-    if admin['behind']:
+        if not admin['origin_main_sha']:
+            warnings.append(
+                'VERIFICATION FAILED: Local admin tracking ref refs/remotes/origin/main is missing; cannot verify admin main parity.'
+            )
+        elif admin['origin_main_sha'] != admin_sha:
+            warnings.append(
+                f"Local admin origin/main ({admin['origin_main_sha']}) differs from shared checkpoint admin main ref ({admin_sha})."
+            )
+
+    # App required commit reference (fail-closed)
+    if shared_meta['app_ref_state'] == 'missing':
+        warnings.append(
+            'VERIFICATION FAILED: Shared checkpoint is missing required Portal app inspected commit SHA.'
+        )
+    elif shared_meta['app_ref_state'] == 'malformed':
+        warnings.append(
+            'VERIFICATION FAILED: Shared checkpoint has malformed Portal app inspected commit SHA.'
+        )
+    else:
+        app_sha = shared_meta['app_main_sha']
+        anc = check_ancestry(app['root'], app_sha, 'HEAD')
+        summary['app_ancestry'] = anc
+        if anc == 'unknown':
+            warnings.append(
+                f'VERIFICATION FAILED (UNKNOWN ANCESTRY): Shared checkpoint app ref ({app_sha}) is not verifiable in local application repository.'
+            )
+        elif anc == 'diverged':
+            warnings.append(
+                f"DIVERGED: App HEAD ({app['head']}) does not descend from shared checkpoint app ref ({app_sha})."
+            )
+        elif app['head'] != app_sha:
+            warnings.append(
+                f"App HEAD ({app['head']}) differs from shared checkpoint app ref ({app_sha}) (ancestry: verified)."
+            )
+        if not app['origin_main_sha']:
+            warnings.append(
+                'VERIFICATION FAILED: Local application tracking ref refs/remotes/origin/main is missing; cannot verify app main parity.'
+            )
+        elif app['origin_main_sha'] != app_sha:
+            warnings.append(
+                f"Local application origin/main ({app['origin_main_sha']}) differs from shared checkpoint app ref ({app_sha})."
+            )
+
+    if admin['upstream_ref'] and (admin['upstream_sha'] is None or admin['behind'] is None):
+        warnings.append(
+            f"VERIFICATION FAILED: Admin tracking ref {admin['upstream_ref']} is configured but unverifiable."
+        )
+    elif admin['behind']:
         warnings.append(
             f"Admin branch {admin['branch']} is behind {admin['upstream_ref']} by {admin['behind']} commit(s) (ahead {admin['ahead']})."
         )
-    if app['behind']:
+    if app['upstream_ref'] and (app['upstream_sha'] is None or app['behind'] is None):
+        warnings.append(
+            f"VERIFICATION FAILED: Application tracking ref {app['upstream_ref']} is configured but unverifiable."
+        )
+    elif app['behind']:
         warnings.append(
             f"App branch {app['branch']} is behind {app['upstream_ref']} by {app['behind']} commit(s) (ahead {app['ahead']})."
         )
+
+    # Content-level worktree verifiability (fail-closed)
+    if not admin['fingerprint']['verifiable']:
+        warnings.append(
+            f"VERIFICATION FAILED: Admin worktree content fingerprint is UNVERIFIABLE ({admin['fingerprint']['reason']})."
+        )
+    if not app['fingerprint']['verifiable']:
+        warnings.append(
+            f"VERIFICATION FAILED: Application worktree content fingerprint is UNVERIFIABLE ({app['fingerprint']['reason']})."
+        )
+
+    # Local draft checks (fail-closed when draft exists)
     if draft_meta is not None:
-        if draft_meta['shared_base'] and draft_meta['shared_base'] != admin['head']:
+        if draft_meta['malformed_revision']:
+            warnings.append('VERIFICATION FAILED: Local draft has malformed Checkpoint revision.')
+        elif not draft_meta['has_revision']:
+            warnings.append(
+                'Local draft is LEGACY (no Checkpoint revision metadata); refresh with --expected-revision 0 or --upgrade-legacy.'
+            )
+        if not draft_meta['shared_base'] or not SHA40_EXACT_RE.fullmatch(str(draft_meta['shared_base'])):
+            warnings.append('VERIFICATION FAILED: Local draft is missing or has malformed Shared checkpoint base SHA.')
+        elif draft_meta['shared_base'] != admin['head']:
             warnings.append(
                 f"Local draft is STALE: shared checkpoint base {draft_meta['shared_base']} != current admin HEAD {admin['head']}."
             )
-        if draft_meta['admin_head'] and draft_meta['admin_head'] != admin['head']:
-            warnings.append(
-                f"Local draft is STALE: recorded admin HEAD {draft_meta['admin_head']} != current {admin['head']}."
-            )
-        if draft_meta['admin_branch'] and draft_meta['admin_branch'] != admin['branch']:
-            warnings.append(
-                f"Local draft is STALE: recorded admin branch {draft_meta['admin_branch']} != current {admin['branch']}."
-            )
-        if draft_meta['admin_status'] is not None and draft_meta['admin_status'] != admin['status']:
-            warnings.append(
-                'Local draft is STALE: admin working-tree status changed since local draft was saved.'
-            )
-        if draft_meta['app_head'] and draft_meta['app_head'] != app['head']:
-            warnings.append(
-                f"Local draft is STALE: recorded app HEAD {draft_meta['app_head']} != current {app['head']}."
-            )
-        if draft_meta['app_branch'] and draft_meta['app_branch'] != app['branch']:
-            warnings.append(
-                f"Local draft is STALE: recorded app branch {draft_meta['app_branch']} != current {app['branch']}."
-            )
-        if draft_meta['app_status'] is not None and draft_meta['app_status'] != app['status']:
-            warnings.append(
-                'Local draft is STALE: application working-tree status changed since local draft was saved.'
-            )
-        if draft_meta['shared_sha256'] and draft_meta['shared_sha256'] != shared_meta['sha256']:
+        if not draft_meta['shared_sha256']:
+            warnings.append('VERIFICATION FAILED: Local draft is missing Shared checkpoint sha256.')
+        elif draft_meta['shared_sha256'] != shared_meta['sha256']:
             warnings.append(
                 'Local draft is STALE: docs/agent/PORTAL_HANDOFF.md content changed since draft was written.'
             )
-        if (
-            shared_meta['task']
-            and draft_meta['task']
-            and draft_meta['task'] != shared_meta['task']
+
+        for label, key_prefix, snap in (
+            ('admin', 'admin', admin),
+            ('application', 'app', app),
         ):
+            rec_head = draft_meta[f'{key_prefix}_head']
+            rec_branch = draft_meta[f'{key_prefix}_branch']
+            rec_status = draft_meta[f'{key_prefix}_status']
+            rec_fp = draft_meta[f'{key_prefix}_fingerprint']
+            if not rec_head or not SHA40_EXACT_RE.fullmatch(str(rec_head)):
+                warnings.append(f'VERIFICATION FAILED: Local draft is missing or has malformed {label} HEAD.')
+            elif rec_head != snap['head']:
+                warnings.append(
+                    f"Local draft is STALE: recorded {label} HEAD {rec_head} != current {snap['head']}."
+                )
+            if not rec_branch:
+                warnings.append(f'VERIFICATION FAILED: Local draft is missing {label} branch.')
+            elif rec_branch != snap['branch']:
+                warnings.append(
+                    f"Local draft is STALE: recorded {label} branch {rec_branch} != current {snap['branch']}."
+                )
+            if rec_status is not None and rec_status != snap['status']:
+                warnings.append(
+                    f'Local draft is STALE: {label} working-tree status changed since local draft was saved.'
+                )
+            if not rec_fp:
+                warnings.append(
+                    f'VERIFICATION FAILED: Local draft is missing {label} worktree content fingerprint (pre-v1.2 draft).'
+                )
+            elif str(rec_fp).startswith('UNVERIFIABLE'):
+                warnings.append(
+                    f'VERIFICATION FAILED: Local draft recorded an UNVERIFIABLE {label} worktree content fingerprint.'
+                )
+            elif snap['fingerprint']['verifiable'] and rec_fp != snap['fingerprint']['value']:
+                warnings.append(
+                    f'Local draft is STALE: {label} working-tree file contents changed since local draft was saved.'
+                )
+
+        if shared_meta['task'] and draft_meta['task'] and draft_meta['task'] != shared_meta['task']:
             warnings.append(
                 f"Local draft task ({draft_meta['task']}) differs from shared checkpoint task ({shared_meta['task']})."
             )
-    return warnings
+    return warnings, summary
 
 
 def fmt(label: str, snapshot: dict) -> str:
@@ -476,44 +811,52 @@ def fmt(label: str, snapshot: dict) -> str:
         f"## {label}\n"
         f"HEAD: {snapshot['head']}\n"
         f"Branch: {snapshot['branch']}\n"
-        f"Local tracking ref: {upstream_line}\n\n"
+        f"Local tracking ref: {upstream_line}\n"
+        f"Worktree content fingerprint: {snapshot['fingerprint']['value']}\n\n"
         f"Recent commits:\n\n```text\n{recent_block}\n```\n\n"
         f"Local status (not for public sharing):\n\n```text\n{snapshot['status']}\n```\n"
     )
 
 
-def atomic_write_text(target: Path, content: str) -> None:
-    with tempfile.NamedTemporaryFile(
-        mode='w',
-        encoding='utf-8',
-        newline='\n',
-        dir=target.parent,
-        delete=False,
-    ) as f:
-        tmp = Path(f.name)
-        f.write(content)
+def atomic_write_text(target: Path, content: str, tmp_dir: Path) -> None:
+    """Write atomically using a temporary file inside the validated gitignored tmp_dir."""
+    tmp: Path | None = None
     try:
+        with tempfile.NamedTemporaryFile(
+            mode='w',
+            encoding='utf-8',
+            newline='\n',
+            prefix='ckpt_',
+            suffix='.tmp',
+            dir=tmp_dir,
+            delete=False,
+        ) as f:
+            tmp = Path(f.name)
+            f.write(content)
+            f.flush()
+            os.fsync(f.fileno())
         os.replace(tmp, target)
+        tmp = None
     finally:
-        tmp.unlink(missing_ok=True)
+        if tmp is not None:
+            tmp.unlink(missing_ok=True)
 
 
-def preserve_previous_draft(root: Path, draft: Path, prev_rev: int) -> str:
+def preserve_previous_draft(root: Path, draft: Path, prev_label: str, tmp_dir: Path) -> str:
     history_dir = assert_contained_safe_path(root, HISTORY_DIR)
     history_dir.mkdir(parents=True, exist_ok=True)
-    # Re-verify after creation
     assert_contained_safe_path(root, HISTORY_DIR)
     stamp = dt.datetime.now(dt.timezone.utc).strftime('%Y%m%dT%H%M%S_%fZ')
-    backup_rel = f'{HISTORY_DIR}/PORTAL_HANDOFF.draft.rev{prev_rev}.{stamp}.md'
+    backup_rel = f'{HISTORY_DIR}/PORTAL_HANDOFF.draft.{prev_label}.{stamp}.md'
     backup_path = assert_contained_safe_path(root, backup_rel)
     seq = 1
     while backup_path.exists():
-        backup_rel = f'{HISTORY_DIR}/PORTAL_HANDOFF.draft.rev{prev_rev}.{stamp}.{seq}.md'
+        backup_rel = f'{HISTORY_DIR}/PORTAL_HANDOFF.draft.{prev_label}.{stamp}.{seq}.md'
         backup_path = assert_contained_safe_path(root, backup_rel)
         seq += 1
     assert_gitignored_untracked(root, backup_rel)
     prev_content = draft.read_text(encoding='utf-8')
-    atomic_write_text(backup_path, prev_content)
+    atomic_write_text(backup_path, prev_content, tmp_dir)
     return backup_rel
 
 
@@ -536,10 +879,10 @@ def build_parser() -> argparse.ArgumentParser:
     s_resume.add_argument(
         '--strict',
         action='store_true',
-        help='Exit non-zero (3) if any stale/drift warning is detected',
+        help='Exit non-zero (3) if any verification failure, staleness, or drift warning is detected',
     )
 
-    s_ckpt = sub.add_parser('checkpoint', help='Write a private local ignored checkpoint draft')
+    s_ckpt = sub.add_parser('checkpoint', help='Write a private local ignored checkpoint draft under local lock')
     s_ckpt.add_argument('--app', type=Path, required=True, help='Root of application repository')
     s_ckpt.add_argument('--agent', required=True)
     s_ckpt.add_argument('--task', required=True)
@@ -549,7 +892,12 @@ def build_parser() -> argparse.ArgumentParser:
         '--expected-revision',
         type=int,
         default=None,
-        help='Expected existing local draft revision (refuses overwrite on mismatch)',
+        help='Required when replacing an existing modern checkpoint; pass 0 (or --upgrade-legacy) for a legacy v1 draft',
+    )
+    s_ckpt.add_argument(
+        '--upgrade-legacy',
+        action='store_true',
+        help='Explicitly upgrade an existing legacy draft (without Checkpoint revision metadata) to rev 1',
     )
     s_ckpt.add_argument(
         '--confirm-handover',
@@ -592,16 +940,18 @@ def main(argv: list[str] | None = None, root: Path = ROOT) -> int:
 
         if same_path(a.app.resolve(), root):
             raise ValueError('Application and administrative repository must be distinct')
-        admin, app = inspect(root), inspect(a.app)
+
         shared = assert_contained_safe_path(root, SHARED)
         if not shared.is_file():
             raise ValueError('Shared checkpoint missing; read latest authorized GitHub ref')
-        shared_meta = parse_shared_checkpoint(shared)
-        draft = assert_contained_safe_path(root, DRAFT)
-        draft_meta = parse_draft_checkpoint(draft) if draft.is_file() else None
-        warnings = detect_staleness(admin, app, shared_meta, draft_meta)
 
         if a.cmd == 'resume':
+            admin, app = inspect(root), inspect(a.app)
+            shared_meta = parse_shared_checkpoint(shared)
+            draft = assert_contained_safe_path(root, DRAFT)
+            draft_meta = parse_draft_checkpoint(draft) if draft.is_file() else None
+            warnings, summary = detect_staleness(admin, app, shared_meta, draft_meta)
+
             print('LOCAL VIEW ONLY. Verify latest remote ref and active writer before work.\n')
             print(shared.read_text(encoding='utf-8'))
             if draft_meta is not None:
@@ -609,12 +959,16 @@ def main(argv: list[str] | None = None, root: Path = ROOT) -> int:
                 print(draft_meta['raw'])
             print(fmt('Current admin', admin))
             print(fmt('Current app', app))
-            print('## Drift & Staleness Check')
+            print('## Verification & Staleness Check')
+            print(f"- Admin ancestry vs shared ref: {summary['admin_ancestry'].upper()}")
+            print(f"- App ancestry vs shared ref: {summary['app_ancestry'].upper()}")
+            print(f"- Admin content fingerprint: {summary['admin_fingerprint']}")
+            print(f"- App content fingerprint: {summary['app_fingerprint']}")
             if warnings:
                 for w in warnings:
                     print('- WARNING: ' + w)
             else:
-                print('- OK: No local drift or staleness detected against inspected refs (still verify remote GitHub manually).')
+                print('- OK: All local refs, ancestry, and content fingerprints verified (still verify remote GitHub manually).')
             if a.strict and warnings:
                 return 3
             return 0
@@ -624,72 +978,115 @@ def main(argv: list[str] | None = None, root: Path = ROOT) -> int:
         if a.status == 'done' and not a.test:
             raise ValueError('Done checkpoint requires actual test evidence or explicit NOT RUN justification')
 
-        # Enforce containment, no symlinks/junctions/reparse points, untracked, and gitignored.
-        draft = assert_contained_safe_path(root, DRAFT)
+        # Pre-validate draft path & gitignore before acquiring lock
+        assert_contained_safe_path(root, DRAFT)
         assert_gitignored_untracked(root, DRAFT)
 
-        prev_rev = int(draft_meta['revision']) if draft_meta is not None else 0
-        if a.expected_revision is not None and prev_rev != a.expected_revision:
-            raise ValueError(
-                f'Checkpoint revision mismatch: expected {a.expected_revision}, actual local draft revision is {prev_rev}. '
-                'Run resume and reconcile before writing.'
-            )
+        with local_checkpoint_lock(root) as tmp_dir:
+            draft = assert_contained_safe_path(root, DRAFT)
+            assert_gitignored_untracked(root, DRAFT)
 
-        if draft_meta is not None:
-            prev_agent = str(draft_meta.get('agent') or '').strip()
-            if prev_agent and prev_agent.casefold() != a.agent.strip().casefold() and not a.confirm_handover:
-                raise ValueError(
-                    f"Conflicting local draft owner: existing draft (rev {prev_rev}) belongs to '{prev_agent}', "
-                    f"not '{a.agent}'. Confirm human handover and pass --confirm-handover to take over locally "
-                    '(note: local checks do not provide distributed locking across computers).'
-                )
+            draft_meta = parse_draft_checkpoint(draft) if draft.is_file() else None
+            prev_label: str | None = None
+            prev_rev = 0
 
-        backup_rel: str | None = None
-        if draft.exists():
-            backup_rel = preserve_previous_draft(root, draft, prev_rev)
+            if draft_meta is None:
+                if a.expected_revision is not None and a.expected_revision != 0:
+                    raise ValueError(
+                        f'Checkpoint revision mismatch: expected {a.expected_revision}, but no local draft exists (rev 0).'
+                    )
+                next_rev = 1
+            else:
+                if draft_meta['malformed_revision']:
+                    raise ValueError(
+                        'Existing local draft has malformed Checkpoint revision metadata; inspect and reconcile manually.'
+                    )
+                if draft_meta['has_revision']:
+                    prev_rev = int(draft_meta['revision'])
+                    if a.expected_revision is None:
+                        raise ValueError(
+                            f'Replacing existing local checkpoint (rev {prev_rev}) requires --expected-revision {prev_rev}. '
+                            'Run resume to verify current revision first.'
+                        )
+                    if a.expected_revision != prev_rev:
+                        raise ValueError(
+                            f'Checkpoint revision mismatch: expected {a.expected_revision}, actual local draft revision is {prev_rev}. '
+                            'Run resume and reconcile before writing.'
+                        )
+                    prev_label = f'rev{prev_rev}'
+                    next_rev = prev_rev + 1
+                else:
+                    # Explicit legacy v1 draft handling
+                    if a.expected_revision is not None and a.expected_revision != 0:
+                        raise ValueError(
+                            f'Legacy local draft has no revision (rev 0); --expected-revision {a.expected_revision} does not match.'
+                        )
+                    if not a.upgrade_legacy and a.expected_revision != 0:
+                        raise ValueError(
+                            'Existing local draft is a legacy checkpoint without revision metadata; '
+                            'pass --expected-revision 0 or --upgrade-legacy to archive it and upgrade to rev 1.'
+                        )
+                    prev_rev = 0
+                    prev_label = 'legacy'
+                    next_rev = 1
 
-        next_rev = prev_rev + 1
-        lines = [
-            '# PRIVATE LOCAL CHECKPOINT — NOT PUBLISHED',
-            '',
-            'Updated: ' + dt.datetime.now(dt.timezone.utc).isoformat(),
-            f'Checkpoint revision: {next_rev}',
-            'Agent: ' + a.agent,
-            'Task: ' + a.task,
-            'Status: ' + a.status,
-            'Next action: ' + a.next,
-            '',
-            'Shared checkpoint base: ' + admin['head'],
-            'Shared checkpoint sha256: ' + str(shared_meta['sha256']),
-            'Previous checkpoint backup: ' + (backup_rel or 'none (initial local draft)'),
-            'Local ownership note: Local machine draft only; does not provide distributed locking across computers.',
-            '',
-        ]
-        for heading, vals in [
-            ('Completed', a.completed),
-            ('Tests', a.test),
-            ('Blockers', a.blocker),
-            ('Approvals', a.approval),
-            ('WIP references', a.wip),
-        ]:
-            lines += ['## ' + heading] + ['- ' + v for v in (vals or ['Not recorded'])] + ['']
-        if warnings:
-            lines += ['## Drift & Staleness Warnings (at checkpoint time)'] + ['- ' + w for w in warnings] + ['']
-        lines += [
-            fmt('Admin worktree', admin),
-            fmt('Application worktree', app),
-            'Review actual diff locally. Redact and run lint-shared + human privacy review before preparing a shared checkpoint. No commit/push/deploy performed.\n',
-        ]
+                prev_agent = str(draft_meta.get('agent') or '').strip()
+                if prev_agent and prev_agent.casefold() != a.agent.strip().casefold() and not a.confirm_handover:
+                    raise ValueError(
+                        f"Conflicting local draft owner: existing draft ({prev_label}) belongs to '{prev_agent}', "
+                        f"not '{a.agent}'. Confirm human handover and pass --confirm-handover to take over locally "
+                        '(note: local locking does not provide distributed locking across computers).'
+                    )
 
-        draft.parent.mkdir(parents=True, exist_ok=True)
-        # Re-verify path safety right before atomic replace
-        draft = assert_contained_safe_path(root, DRAFT)
-        atomic_write_text(draft, '\n'.join(lines))
-        msg = f'Saved local checkpoint: {DRAFT} (rev {next_rev}, not published)'
-        if backup_rel:
-            msg += f'; previous draft preserved at {backup_rel}'
-        print(msg)
-        return 0
+            # Inspect inside lock so recorded snapshot matches locked transaction state
+            admin, app = inspect(root), inspect(a.app)
+            shared_meta = parse_shared_checkpoint(shared)
+            warnings, _ = detect_staleness(admin, app, shared_meta, draft_meta)
+
+            backup_rel: str | None = None
+            if draft.exists() and prev_label is not None:
+                backup_rel = preserve_previous_draft(root, draft, prev_label, tmp_dir)
+
+            lines = [
+                '# PRIVATE LOCAL CHECKPOINT — NOT PUBLISHED',
+                '',
+                'Updated: ' + dt.datetime.now(dt.timezone.utc).isoformat(),
+                f'Checkpoint revision: {next_rev}',
+                'Agent: ' + a.agent,
+                'Task: ' + a.task,
+                'Status: ' + a.status,
+                'Next action: ' + a.next,
+                '',
+                'Shared checkpoint base: ' + admin['head'],
+                'Shared checkpoint sha256: ' + str(shared_meta['sha256']),
+                'Previous checkpoint backup: ' + (backup_rel or 'none (initial local draft)'),
+                'Local ownership note: Local machine interprocess lock only; does not provide distributed locking across computers.',
+                '',
+            ]
+            for heading, vals in [
+                ('Completed', a.completed),
+                ('Tests', a.test),
+                ('Blockers', a.blocker),
+                ('Approvals', a.approval),
+                ('WIP references', a.wip),
+            ]:
+                lines += ['## ' + heading] + ['- ' + v for v in (vals or ['Not recorded'])] + ['']
+            if warnings:
+                lines += ['## Drift & Verification Warnings (at checkpoint time)'] + ['- ' + w for w in warnings] + ['']
+            lines += [
+                fmt('Admin worktree', admin),
+                fmt('Application worktree', app),
+                'Review actual diff locally. Redact and run lint-shared + human privacy review before preparing a shared checkpoint. No commit/push/deploy performed.\n',
+            ]
+
+            draft.parent.mkdir(parents=True, exist_ok=True)
+            draft = assert_contained_safe_path(root, DRAFT)
+            atomic_write_text(draft, '\n'.join(lines), tmp_dir)
+            msg = f'Saved local checkpoint: {DRAFT} (rev {next_rev}, not published)'
+            if backup_rel:
+                msg += f'; previous draft preserved at {backup_rel}'
+            print(msg)
+            return 0
     except (ValueError, OSError) as exc:
         p.exit(2, str(exc) + '\n')
 

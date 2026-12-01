@@ -31,6 +31,7 @@ scratch/
 # Local cross-harness active task
 .agent/CURRENT_TASK.md
 
-# Private local Portal relay checkpoints & backups
+# Private local Portal relay checkpoints, backups, and temp/lock files
 .agent/PORTAL_HANDOFF.draft.md
 .agent/PORTAL_HANDOFF.history/
+.agent/PORTAL_HANDOFF.tmp/
